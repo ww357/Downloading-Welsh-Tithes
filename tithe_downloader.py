@@ -262,13 +262,13 @@ def relink_paths(conn):
                             "OR parcels_path IS NOT NULL").fetchall():
         folder, stem = map_paths(row)
         updates = {}
-        if row["image_path"] and not Path(row["image_path"]).exists():
+        if row["image_path"] and not os.path.exists(row["image_path"]):
             ext = Path(row["image_path"].replace("\\", "/")).suffix.lower()
             for cand in [ext] + [e for e in _IMAGE_EXTS if e != ext]:
                 if (folder / f"{stem}{cand}").exists():
                     updates["image_path"] = str(folder / f"{stem}{cand}")
                     break
-        if row["parcels_path"] and not Path(row["parcels_path"]).exists():
+        if row["parcels_path"] and not os.path.exists(row["parcels_path"]):
             gj = folder / f"{stem}.parcels.geojson"
             if gj.exists():
                 updates["parcels_path"] = str(gj)
@@ -1116,7 +1116,7 @@ def process_parcels_and_georef(conn, row, refetch=False, georef=True, warp=False
     # Anchor all outputs next to the image if it exists (the VRT references
     # the image by relative filename, so they must share a directory).
     img_path = Path(row["image_path"]) if row["image_path"] else None
-    if img_path and img_path.exists():
+    if img_path and os.path.exists(img_path):
         folder, stem = img_path.parent, img_path.stem
     else:
         folder, stem = map_paths(row)
@@ -1142,7 +1142,7 @@ def process_parcels_and_georef(conn, row, refetch=False, georef=True, warp=False
     if not georef:
         return True, fetched
 
-    if not img_path.exists():
+    if not os.path.exists(img_path):
         logging.warning("  Image not on disk -- parcels written, georeferencing skipped.")
         return True, fetched
 
@@ -1240,10 +1240,10 @@ def _resolve_geojson_path(row):
     location beside its image / in the county folder."""
     if row["parcels_path"]:
         p = Path(row["parcels_path"])
-        if p.exists():
+        if os.path.exists(p):
             return p
     img = Path(row["image_path"]) if row["image_path"] else None
-    if img and img.exists():
+    if img and os.path.exists(img):
         cand = img.parent / f"{img.stem}.parcels.geojson"
     else:
         folder, stem = map_paths(row)
@@ -1619,7 +1619,7 @@ def cmd_download(args):
             time.sleep(API_DELAY)
 
         # Respect an already-registered image location (e.g. legacy downloads)
-        if row["image_path"] and Path(row["image_path"]).exists():
+        if row["image_path"] and os.path.exists(row["image_path"]):
             img_path = Path(row["image_path"])
             folder = img_path.parent
         else:
@@ -1668,7 +1668,7 @@ def cmd_download(args):
 def _has_image_on_disk(row):
     """True if the map's scan exists at its registered or conventional path --
     catches scans downloaded before the DB registered them (status 'ready')."""
-    if row["image_path"] and Path(row["image_path"]).exists():
+    if row["image_path"] and os.path.exists(row["image_path"]):
         return True
     folder, stem = map_paths(row)
     return (folder / f"{stem}.jpg").exists()
@@ -2060,7 +2060,7 @@ def cmd_export_toolkit(args):
         sheet = args.sheet_name or map_paths(row)[1]
         img = Path(row["image_path"])
         gj = Path(row["parcels_path"])
-        if not img.exists() or not gj.exists():
+        if not os.path.exists(img) or not os.path.exists(gj):
             logging.warning(f"  {sheet}: image or parcels file missing -- skipping.")
             failed += 1
             continue
@@ -2276,7 +2276,7 @@ def cmd_geopackage(args):
     by_county = {}
     for row in rows:
         gj = Path(row["parcels_path"])
-        if not gj.exists():
+        if not os.path.exists(gj):
             logging.warning(f"  Missing parcel file, skipping: {gj}")
             continue
         by_county.setdefault(row["county"] or "Unknown", []).append(row)
