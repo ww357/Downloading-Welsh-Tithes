@@ -30,6 +30,11 @@ parcel lon/lat from the NLW API are reprojected to BNG once (via GDAL's
 gdaltransform) and every fit, residual, VRT, world file, warp and GeoPackage
 works in metres from there.
 
+A map that fits poorly (typical error 50 m or more) usually has parcel points
+from another sheet filed under it, or several pieces drawn on one sheet. Such
+maps are georeferenced from their largest group of agreeing points, and
+`status` lists any whose other points that fit does not cover.
+
 Apportionment page images are NOT downloaded (the parcel points replace them).
 
 Workflow
@@ -108,6 +113,9 @@ MAX_RETRIES   = 4
 _IMAGE_EXTS   = (".jpg", ".jpeg", ".tiff", ".tif", ".png")
 
 MIN_GCPS      = 6     # minimum parcels needed for a polynomial fit
+GOOD_FIT_M    = 50    # typical (median) error below this needs no extra point filtering
+MIN_GROUP     = 15    # fewest agreeing points that count as a group
+MIN_INK       = 0.8   # share of a group's points that must sit on writing
 
 BNG_EPSG      = 27700   # British National Grid -- CRS of every georef output
 
@@ -237,6 +245,8 @@ def init_db():
         # Ground area (ha) of the convex hull of a map's parcel points -- a proxy
         # for how much land the map covers. Populated by `coverage` / on fetch.
         conn.execute("ALTER TABLE maps ADD COLUMN coverage_hectares REAL")
+    if "georef_flag" not in cols:
+        conn.execute("ALTER TABLE maps ADD COLUMN georef_flag TEXT")
     conn.commit()
     relink_paths(conn)
     conn.close()
@@ -837,6 +847,107 @@ def _sigma_clip(gcps, sigma=3.0):
     return kept
 
 
+def _typical_error_m(fitted_gcps, all_gcps):
+    """Median error over all_gcps of a fit made from fitted_gcps."""
+    import numpy as np
+    order = 2 if len(fitted_gcps) >= 12 else 1
+    e_c, n_c, design = _fit_polynomial(fitted_gcps, order)
+    return float(np.median(_residuals_m(all_gcps, e_c, n_c, design)))
+
+
+def _largest_group(gcps, tries=500):
+    """RANSAC: fit three random points many times, keep the fit most points agree
+    with, then refine it. Returns True/False per point."""
+    import numpy as np
+    points = np.array(gcps)
+    design = np.column_stack([np.ones(len(points)), points[:, :2]])
+    ground = points[:, 2:]
+
+    rng = np.random.default_rng(0)   # fixed seed, so re-runs give the same result
+    best = np.zeros(len(points), bool)
+    for _ in range(tries):
+        sample = rng.choice(len(points), 3, replace=False)
+        coef = np.linalg.lstsq(design[sample], ground[sample], rcond=None)[0]
+        agree = np.linalg.norm(design @ coef - ground, axis=1) < 2 * GOOD_FIT_M
+        if agree.sum() > best.sum():
+            best = agree
+
+    for _ in range(10):
+        if best.sum() < MIN_GROUP:
+            break
+        e_c, n_c, curve = _fit_polynomial([g for g, keep in zip(gcps, best) if keep], order=2)
+        errors = np.array(_residuals_m(gcps, e_c, n_c, curve))
+        updated = errors < max(GOOD_FIT_M, 3 * np.median(errors[best]))
+        if (updated == best).all():
+            break
+        best = updated
+    return best
+
+
+def _group_points(gcps):
+    """Split points into groups that each agree on one transform.
+    Returns (groups, largest first; leftover points)."""
+    groups, remaining = [], gcps
+    while len(remaining) >= MIN_GROUP:
+        in_group = _largest_group(remaining)
+        if in_group.sum() < MIN_GROUP:
+            break
+        groups.append([g for g, keep in zip(remaining, in_group) if keep])
+        remaining = [g for g, keep in zip(remaining, in_group) if not keep]
+    return sorted(groups, key=len, reverse=True), remaining
+
+
+def _sits_on_ink(image, gcp, scale):
+    """True if there is writing where this point says its field number is."""
+    import numpy as np
+    px, py = int(gcp[0]), int(gcp[1])
+    half_w, half_h = 55 // scale, 35 // scale
+    if not (half_w <= px < image.width - half_w and half_h <= py < image.height - half_h):
+        return False
+    window = image.crop((px - half_w, py - half_h, px + half_w, py + half_h))
+    grey = np.array(window.convert("L"), dtype=int)
+    return bool((grey < np.median(grey) - 40).mean() > 0.015)
+
+
+def select_gcps(gcps, img_path, scale=1):
+    """Choose the control points to georeference a scan with.
+
+    A map that already fits well is only sigma-clipped. Otherwise the points are
+    split into groups, groups that mostly don't sit on writing (parcels from
+    another sheet) are dropped, and the largest remaining group is used.
+
+    Returns (gcps_to_fit, pixels_from_other_sheets, flag or None)."""
+    clipped = _sigma_clip(gcps)
+    if len(clipped) < MIN_GCPS or _typical_error_m(clipped, gcps) < GOOD_FIT_M:
+        return clipped, set(), None
+
+    groups, leftovers = _group_points(gcps)
+    pieces, other_sheet = [], []
+    with Image.open(img_path) as image:
+        for group in groups:
+            share_on_ink = sum(_sits_on_ink(image, g, scale) for g in group) / len(group)
+            if share_on_ink >= MIN_INK:
+                pieces.append(group)
+            else:
+                other_sheet += group
+        other_sheet += [g for g in leftovers if not _sits_on_ink(image, g, scale)]
+
+    if not pieces:
+        logging.warning("  Poor fit, and no group of points matches the scan.")
+        return clipped, set(), "poor fit"
+
+    main = pieces[0]
+    logging.info(f"  Poor fit -- using the main group of {len(main)} of {len(gcps)} "
+                 f"points; {len(other_sheet)} look like they belong to another sheet.")
+    flag = None
+    on_this_scan = len(gcps) - len(other_sheet)
+    uncovered = on_this_scan - len(main)
+    if uncovered >= MIN_GCPS:
+        flag = f"{uncovered} of {on_this_scan} points outside the main fit"
+        logging.warning(f"  {flag} (detached area, inset or warped part?).")
+    return main, {(int(g[0]), int(g[1])) for g in other_sheet}, flag
+
+
 _BNG_WKT = (
     'PROJCS["OSGB 1936 / British National Grid",'
     'GEOGCS["OSGB 1936",DATUM["OSGB_1936",'
@@ -1044,7 +1155,7 @@ def process_parcels_and_georef(conn, row, refetch=False, georef=True, warp=False
         logging.warning(f"  Only {len(gcps)} usable GCPs (need {MIN_GCPS}) -- "
                         "georeferencing skipped.")
         return True, fetched
-    gcps = _sigma_clip(gcps)
+    gcps, _, flag = select_gcps(gcps, img_path, scale)
     if len(gcps) < MIN_GCPS:
         logging.warning("  Too few GCPs after outlier removal -- georeferencing skipped.")
         return True, fetched
@@ -1081,9 +1192,9 @@ def process_parcels_and_georef(conn, row, refetch=False, georef=True, warp=False
                 gcps_vrt.unlink(missing_ok=True)
 
     conn.execute(
-        "UPDATE maps SET status='georeferenced', georef_rms_m=?, "
+        "UPDATE maps SET status='georeferenced', georef_rms_m=?, georef_flag=?, "
         "image_path=COALESCE(image_path, ?) WHERE map_pid=?",
-        (round(rms2, 1), str(img_path), row["map_pid"]),
+        (round(rms2, 1), flag, str(img_path), row["map_pid"]),
     )
     conn.commit()
     return True, fetched
@@ -1984,7 +2095,7 @@ def cmd_export_toolkit(args):
             logging.warning(f"  Only {len(gcps_bng)} GCPs -- skipping.")
             failed += 1
             continue
-        gcps_bng = _sigma_clip(gcps_bng)
+        gcps_bng, other_sheet, _ = select_gcps(gcps_bng, img, scale)
         e2, n2, d2 = _fit_polynomial(gcps_bng, order=2)
         rms = float(np.sqrt(np.mean(np.array(_residuals_m(gcps_bng, e2, n2, d2)) ** 2)))
         fingerprint = _fingerprint(gcps_bng)
@@ -2048,7 +2159,7 @@ def cmd_export_toolkit(args):
             for f in features:
                 pr = f.get("properties", {})
                 px, py = pr.get("pixel_x"), pr.get("pixel_y")
-                if px is None or py is None:
+                if px is None or py is None or (px, py) in other_sheet:
                     continue
                 pixel_pts.append((px, py))
                 props_list.append(pr)
@@ -2289,6 +2400,15 @@ def cmd_status(args):
         for r in rows:
             print(f"  {(r['county'] or 'Unknown'):<14} {r['total']:>5} "
                   f"{r['dl'] or 0:>11} {r['geo'] or 0:>7}")
+
+    flagged = conn.execute(
+        "SELECT map_pid, parish, georef_flag FROM maps "
+        "WHERE georef_flag IS NOT NULL ORDER BY parish"
+    ).fetchall()
+    if flagged:
+        print(f"\n  Check in QGIS ({len(flagged)} maps):")
+        for r in flagged:
+            print(f"    {r['map_pid']:>9}  {(r['parish'] or '?')[:30]:<30} {r['georef_flag']}")
     print("=" * 64 + "\n")
     conn.close()
 

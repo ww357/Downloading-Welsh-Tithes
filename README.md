@@ -71,9 +71,9 @@ no georeferencing at all. The tool derives everything else:
 1. Each parcel with a pixel position becomes a ground control point (GCP):
    pixel → lon/lat. Duplicates are dropped.
 2. The GCPs are reprojected to **BNG** once, with `gdaltransform`.
-3. Outliers are removed (3σ) and the pixel → BNG polynomial fits are made in
-   metres: affine (1st order, for the `.vrt` / world file) and quadratic (2nd
-   order, for warping and the RMS stored in the database).
+3. Outliers are removed (see below) and the pixel → BNG polynomial fits are
+   made in metres: affine (1st order, for the `.vrt`) and quadratic (2nd order,
+   for warping and the RMS stored in the database).
 
 | Output | CRS |
 |--------|-----|
@@ -83,9 +83,23 @@ no georeferencing at all. The tool derives everything else:
 | `parcels.gpkg` | EPSG:27700 |
 | `export-toolkit` outputs | EPSG:27700 |
 
-`georef_rms_m` (database) is the quadratic-fit residual in metres. Expect tens
-to hundreds of metres: tithe maps are not survey-grade and many are not
-north-up.
+**Which points are used.** Every map first has its extreme (3σ) outliers
+removed. If the typical (median) error over all its points is then under 50 m,
+nothing else happens. Otherwise the usual cause is that parcel points from
+another sheet of the parish are filed under this scan, or that several pieces
+(detached areas, insets) are drawn on one sheet. For these maps:
+
+1. The points are split into groups that each agree on one transform.
+2. Groups that mostly don't sit on writing in the scan are treated as belonging
+   to another sheet, and are also left out of the `export-toolkit` seed points.
+3. The map is georeferenced from its largest remaining group.
+4. If 6 or more points on the scan are outside that fit, the map is flagged:
+   `status` lists it. Those parts of the sheet may be in the wrong place, so
+   check them in QGIS.
+
+`georef_rms_m` (database) is the quadratic-fit residual in metres, over the
+points used. It measures agreement with NLW's parcel coordinates, not with
+Ordnance Survey mapping.
 
 **Using it in QGIS.** Set the project CRS to EPSG:27700 and everything lines up
 and measures in metres. Parcel points in `parcels.gpkg` sit at the position
